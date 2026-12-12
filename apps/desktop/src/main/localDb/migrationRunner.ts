@@ -609,6 +609,8 @@ export function prepareMigrationRuntimeManifest(
   drizzleDir: string,
   databaseVersion: number,
   hostWriter = false,
+  publish = writeMigrationRuntimeManifestFile,
+  db?: Database.Database,
 ): { bootstrappedLegacyBaseline: boolean } {
   if (!Number.isSafeInteger(databaseVersion) || databaseVersion < -1) {
     throw new Error(`invalid database schema_version for runtime manifest: ${databaseVersion}`);
@@ -621,6 +623,20 @@ export function prepareMigrationRuntimeManifest(
   if (existing?.version === 2 && !hostWriter) throw new Error('HOST_PROFILE_ADOPTED: 请使用新版 Cindy 客户端连接本机 Host。');
   if (existing) {
     const expectedBySeq = new Map(expected.migrations.map((identity) => [identity.seq, identity]));
+    if (db && databaseVersion >= 177 && databaseVersion <= 179
+      && existing.migrations.some(m => m.seq === 177 && m.fileName === '0177_orca_fork_checkpoints.sql')) {
+      const rows = db.prepare('SELECT seq,file_name,content_hash FROM migration_history WHERE seq>=177 ORDER BY seq')
+        .all() as Array<{ seq: number; file_name: string; content_hash: string }>;
+      if (rows.length !== databaseVersion - 176) throw new Error('Unexpected team fork preview migration history');
+      for (const [index, row] of rows.entries()) {
+        const canonical = expectedBySeq.get(row.seq + 1);
+        const oldName = String(row.seq).padStart(4, '0') + canonical?.fileName.slice(4);
+        if (row.seq !== 177 + index || !canonical || canonical.scriptHash !== null ||
+          row.file_name !== oldName || row.content_hash !== canonical.sqlHash)
+          throw new Error('Unexpected team fork preview migration identity');
+        expectedBySeq.set(row.seq, { ...canonical, seq: row.seq, fileName: oldName });
+      }
+    }
     const existingBySeq = new Map(existing.migrations.map((identity) => [identity.seq, identity]));
     for (const identity of existing.migrations) {
       if (identity.seq > databaseVersion) continue;
@@ -638,7 +654,7 @@ export function prepareMigrationRuntimeManifest(
         );
       }
     }
-    for (const identity of expected.migrations) {
+    for (const identity of expectedBySeq.values()) {
       if (identity.seq > databaseVersion) continue;
       const applied = existingBySeq.get(identity.seq);
       if (!applied || !runtimeIdentityMatches(applied, identity)) {
@@ -653,7 +669,7 @@ export function prepareMigrationRuntimeManifest(
     migrations: expected.migrations,
   };
   if (!existing || JSON.stringify(existing) !== JSON.stringify(next)) {
-    writeMigrationRuntimeManifestFile(dbFilePath, next);
+    publish(dbFilePath, next);
   }
   return { bootstrappedLegacyBaseline: existing === null };
 }

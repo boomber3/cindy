@@ -12,7 +12,8 @@ import { messageToCamel } from '../localDb/mapper';
 import { patchMessageAgentMetaWithResultRow } from '../localDb/messageMutations';
 import * as schema from '../localDb/schema';
 import { createBetterSqliteDatabase } from '../localDb/betterSqliteFactory';
-import { listPendingMigrations, runMigrationReplay } from '../localDb/migrationRunner';
+import { runSchemaStartupPolicy } from "../localDb/schemaStartupPolicy";
+import { createMigrationRuntimeManifest, migrationRuntimeManifestPath, prepareMigrationRuntimeManifest, readSchemaVersion, listPendingMigrations, runMigrationReplay } from '../localDb/migrationRunner';
 import { createDbClient, type DbClient } from '../localDb/client/DbClient';
 import { createDbClientForHandle } from '../localDb/client/createDbClientForHandle';
 import { discardInterruptedTeamFork, forkTeamAtCheckpoint } from '../maker-orchestration/team-fork';
@@ -434,6 +435,18 @@ it.each([false, true])(
       expect(teams).toHaveLength(2);
       db.prepare("UPDATE messages SET agent_meta=json_set(agent_meta,'$.nativeForkAnchor.id',?,'$.turnCostUsd',1) WHERE id=?").run(randomUUID(), codexReply);
       await expect(forkCodexLead('changed-native-anchor')).rejects.toThrow('NO_CHECKPOINT');
+      const archiveLead = session('archive-lead');
+      const archiveWorker = session('archive-worker');
+      db.exec("UPDATE sessions SET orca_role='lead' WHERE id='archive-lead'; INSERT INTO orca_teams(id,lead_session_id,created_at,updated_at) VALUES('archive-team','archive-lead',1,1); INSERT INTO orca_workers(id,team_id,session_id,role,created_at,updated_at) VALUES('archive-link','archive-team','archive-worker','reviewer',1,1)");
+      archiveWorker('user', 'question');
+      archiveWorker('assistant', 'answer');
+      const beforeArchive = archiveLead('assistant', 'before archive');
+      db.prepare("UPDATE sessions SET status='archived' WHERE id='archive-worker'").run();
+      const afterArchive = archiveLead('assistant', 'after archive');
+      for (const [cut, child, count] of [[beforeArchive, 'before-archive', 1], [afterArchive, 'after-archive', 0]] as const) {
+        await forkTeamAtCheckpoint(client, 'archive-lead', cut, child, async () => {}, async () => {});
+        expect(db.prepare('SELECT count(*) AS n FROM orca_workers w JOIN orca_teams t ON t.id=w.team_id WHERE t.lead_session_id=?').get(child)).toEqual({ n: count });
+      }
     } finally {
       await thread?.dispose();
       db.close();
@@ -442,8 +455,9 @@ it.each([false, true])(
   },
 );
 
-it.each([177, 178, 179])('upgrades team fork preview %i without replacing checkpoints', version => {
-  const db = createBetterSqliteDatabase(':memory:');
+it.each([177, 178, 179])('upgrades team fork preview %i without replacing checkpoints', async version => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preview-'));
+  const db = createBetterSqliteDatabase(path.join(root, 'test.db'));
   try {
     db.loadExtension(process.env.CINDY_TEST_VEC_PATH ?? path.resolve('native/sqlite-vec',
       process.platform + '-' + process.arch, process.platform === 'darwin' ? 'vec0.dylib' : process.platform === 'win32' ? 'vec0.dll' : 'vec0.so'));
@@ -457,7 +471,35 @@ it.each([177, 178, 179])('upgrades team fork preview %i without replacing checkp
     const checkpoints = db.prepare('SELECT * FROM orca_fork_checkpoints');
     const before = checkpoints.all();
     expect(before).toHaveLength(1);
-    expect(runMigrationReplay(db, { drizzleDir }).finalVersion).toBe(180);
+    const manifest = createMigrationRuntimeManifest(drizzleDir);
+    manifest.migrations = manifest.migrations.filter(m => m.seq <= 176).concat(preview.map(m => ({
+      seq: m.seq, fileName: m.fileName, scriptHash: null, sqlHash: createHash('sha256').update(fs.readFileSync(m.sqlPath)).digest('hex'),
+    })));
+    const file = migrationRuntimeManifestPath(db.name);
+    const start = (interrupt = false) => runSchemaStartupPolicy({
+      sharedPassive: false, checkCompatibility: () => ({ compatible: true }),
+      prepareRuntimeManifest: () => { prepareMigrationRuntimeManifest(db.name, drizzleDir, readSchemaVersion(db), false, undefined, db); },
+      runMigrations: async () => {
+        if (interrupt) throw new Error('interrupted after manifest');
+        runMigrationReplay(db, { drizzleDir });
+      },
+      handleSchemaDrift: async () => {}, cleanupSchemaDdl: () => {},
+    });
+    const known = JSON.stringify(manifest);
+    manifest.migrations.at(-1)!.scriptHash = 'invalid';
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    await expect(start()).rejects.toThrow();
+    fs.writeFileSync(file, known);
+    const lastMigration = preview.at(-1)!;
+    const hash = createHash('sha256').update(fs.readFileSync(lastMigration.sqlPath)).digest('hex');
+    db.prepare('UPDATE migration_history SET content_hash=? WHERE seq=?').run('invalid', version);
+    await expect(start()).rejects.toThrow('Unexpected team fork preview migration identity');
+    expect(fs.readFileSync(file, 'utf8')).toBe(known);
+    db.prepare('UPDATE migration_history SET content_hash=? WHERE seq=?').run(hash, version);
+    await expect(start(true)).rejects.toThrow('interrupted after manifest');
+    expect(readSchemaVersion(db)).toBe(version);
+    expect((await start()).ready).toBe(true);
+    expect((await start()).ready).toBe(true);
     expect(checkpoints.all()).toEqual(before);
     expect(db.prepare('SELECT file_name FROM migration_history WHERE seq>=177 ORDER BY seq').all())
       .toEqual(migrations.filter(m => m.seq >= 177).map(m => ({ file_name: m.fileName })));
@@ -465,5 +507,6 @@ it.each([177, 178, 179])('upgrades team fork preview %i without replacing checkp
     expect(runMigrationReplay(db, { drizzleDir }).applied).toEqual([]);
   } finally {
     db.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
